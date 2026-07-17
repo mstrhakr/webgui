@@ -534,11 +534,16 @@ class DockerUpdate{
 			return null;
 		}
 		/*
-		 * Step 2: Get www-authenticate header from manifest url to generate token or basic auth
+		 * Step 2: Get www-authenticate header from manifest url to generate token or basic auth.
+		 * Accept both docker and OCI media types for manifest lists / indexes and single-arch manifests.
 		 */
-		$header = ['Accept: application/vnd.docker.distribution.manifest.list.v2+json,application/vnd.docker.distribution.manifest.v2+json,application/vnd.oci.image.index.v1+json'];
-		$digest_ch = getCurlHandle($manifestURL, 'HEAD', $header);
+		$accept = 'application/vnd.docker.distribution.manifest.list.v2+json,'
+			.'application/vnd.oci.image.index.v1+json,'
+			.'application/vnd.docker.distribution.manifest.v2+json,'
+			.'application/vnd.oci.image.manifest.v1+json';
+		$header = ['Accept: '.$accept];
 		preg_match('@www-authenticate:\s*Bearer\s*(.*)@i', $reply, $matches);
+		$basicUserPwd = null;
 		if (!empty($matches[1])) {
 			$strArgs = explode(',', $matches[1]);
 			$args = [];
@@ -570,26 +575,126 @@ class DockerUpdate{
 			array_push($header, 'Authorization: Bearer '.$token);
 		}
 		if (preg_match('@www-authenticate:\s*Basic\s*@i', $reply)) {
-			if (!empty($registryAuth['password'])) curl_setopt($digest_ch, CURLOPT_USERPWD, $registryAuth['username'].':'.$registryAuth['password']);
-			else return null;
+			if (!empty($registryAuth['password'])) {
+				$basicUserPwd = $registryAuth['username'].':'.$registryAuth['password'];
+			} else {
+				return null;
+			}
 		}
 		/**
-		 * Step 3: Get Docker-Content-Digest header from manifest file
+		 * Step 3: GET the manifest body. If it is a manifest list / OCI image index,
+		 * resolve the platform-specific entry that matches the running host and fetch
+		 * that manifest. Return the image config digest, which is content-addressed on
+		 * the actual layer set and only changes when there is real new content
+		 * (unlike the top-level index digest, which changes whenever the registry
+		 * republishes the index over identical layers).
 		 */
-		curl_setopt($digest_ch, CURLOPT_HTTPHEADER, $header);
-		$reply = curl_exec($digest_ch);
-		if (curl_errno($ch) !== 0) {
-			//$this->debug('Error: curl error getting manifest: '.curl_error($ch));
-			return null;
+		$manifestJson = $this->fetchManifestBody($manifestURL, $header, $basicUserPwd);
+		if ($manifestJson === null) {
+			// Registry did not return a parseable manifest body; fall back to the
+			// legacy index-digest HEAD so behavior is no worse than before.
+			return $this->fetchManifestDigestHead($manifestURL, $header, $basicUserPwd);
 		}
-		preg_match('@Docker-Content-Digest:\s*(.*)@i', $reply, $matches);
-		if (empty($matches[1])) {
-			//$this->debug('Error: Docker-Content-Digest header is empty or missing');
-			return null;
+		$mediaType = $manifestJson['mediaType'] ?? '';
+		$isIndex = in_array($mediaType, [
+			'application/vnd.docker.distribution.manifest.list.v2+json',
+			'application/vnd.oci.image.index.v1+json',
+		], true) || !empty($manifestJson['manifests']);
+		if ($isIndex && !empty($manifestJson['manifests']) && is_array($manifestJson['manifests'])) {
+			$platformDigest = $this->pickPlatformManifestDigest($manifestJson['manifests']);
+			if (!$platformDigest) {
+				return $this->fetchManifestDigestHead($manifestURL, $header, $basicUserPwd);
+			}
+			$platformURL = sprintf('%s%s%s/manifests/%s',
+				$registryAuth['apiUrl'], $registryAuth['repository'], $registryAuth['imageName'], $platformDigest);
+			$platformJson = $this->fetchManifestBody($platformURL, $header, $basicUserPwd);
+			if ($platformJson === null) {
+				return $this->fetchManifestDigestHead($manifestURL, $header, $basicUserPwd);
+			}
+			$configDigest = $platformJson['config']['digest'] ?? '';
+			if ($configDigest) return $configDigest;
+			return $this->fetchManifestDigestHead($manifestURL, $header, $basicUserPwd);
 		}
-		$digest = trim($matches[1]);
-		//$this->debug('Remote Digest: '.$digest);
-		return $digest;
+		// Single-arch manifest (docker v2 or oci image manifest): read config digest directly.
+		$configDigest = $manifestJson['config']['digest'] ?? '';
+		if ($configDigest) return $configDigest;
+		return $this->fetchManifestDigestHead($manifestURL, $header, $basicUserPwd);
+	}
+
+	/**
+	 * GET a manifest URL and return its decoded JSON body, or null on transport /
+	 * parse failure. Reuses the caller-supplied header list (which carries the
+	 * bearer token and Accept types) and optional HTTP basic credentials.
+	 */
+	private function fetchManifestBody($url, array $header, $basicUserPwd = null) {
+		$ch = getCurlHandle($url, 'GET');
+		curl_setopt($ch, CURLOPT_HTTPHEADER, $header);
+		if ($basicUserPwd !== null) curl_setopt($ch, CURLOPT_USERPWD, $basicUserPwd);
+		$body = curl_exec($ch);
+		if (curl_errno($ch) !== 0) return null;
+		$httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
+		if ($httpCode >= 400) return null;
+		$json = json_decode($body, true);
+		if (!is_array($json)) return null;
+		return $json;
+	}
+
+	/**
+	 * Legacy fallback: HEAD the manifest URL and return the Docker-Content-Digest
+	 * header. Only invoked when the manifest body path fails; preserves the pre-fix
+	 * behavior so the update indicator never gets worse than before.
+	 */
+	private function fetchManifestDigestHead($url, array $header, $basicUserPwd = null) {
+		$ch = getCurlHandle($url, 'HEAD');
+		curl_setopt($ch, CURLOPT_HTTPHEADER, $header);
+		if ($basicUserPwd !== null) curl_setopt($ch, CURLOPT_USERPWD, $basicUserPwd);
+		$reply = curl_exec($ch);
+		if (curl_errno($ch) !== 0) return null;
+		preg_match('@Docker-Content-Digest:\s*(.*)@i', (string)$reply, $matches);
+		if (empty($matches[1])) return null;
+		return trim($matches[1]);
+	}
+
+	/**
+	 * Pick the manifest entry from an index that matches the running host's platform.
+	 * Falls back through amd64 / arm64 preferences so pre-fix systems that stored an
+	 * amd64-only assumption still resolve on ARM hardware.
+	 */
+	private function pickPlatformManifestDigest(array $manifests) {
+		$hostArch = php_uname('m');
+		$archMap = [
+			'x86_64'  => 'amd64',
+			'amd64'   => 'amd64',
+			'aarch64' => 'arm64',
+			'arm64'   => 'arm64',
+			'armv7l'  => 'arm',
+			'armv6l'  => 'arm',
+		];
+		$wantArch = $archMap[$hostArch] ?? 'amd64';
+		$wantOs   = 'linux';
+		// Preferred: exact os+arch match.
+		foreach ($manifests as $entry) {
+			$p = $entry['platform'] ?? [];
+			if (($p['os'] ?? '') === $wantOs && ($p['architecture'] ?? '') === $wantArch) {
+				// Skip attestation / unknown-platform entries.
+				if (($p['architecture'] ?? '') === 'unknown') continue;
+				if (!empty($entry['digest'])) return $entry['digest'];
+			}
+		}
+		// Secondary: any linux/amd64 entry.
+		foreach ($manifests as $entry) {
+			$p = $entry['platform'] ?? [];
+			if (($p['os'] ?? '') === 'linux' && ($p['architecture'] ?? '') === 'amd64') {
+				if (!empty($entry['digest'])) return $entry['digest'];
+			}
+		}
+		// Last resort: first non-attestation entry with a digest.
+		foreach ($manifests as $entry) {
+			$p = $entry['platform'] ?? [];
+			if (($p['architecture'] ?? '') === 'unknown') continue;
+			if (!empty($entry['digest'])) return $entry['digest'];
+		}
+		return null;
 	}
 
 	// DEPRECATED: Only used for Docker Index V1 type update checks
@@ -615,13 +720,15 @@ class DockerUpdate{
 		$updateStatus = DockerUtil::loadJSON($dockerManPaths['update-status']);
 		$images = $image ? [DockerUtil::ensureImageTag($image)] : array_map(function($ar){return $ar['Tags'][0]??'';}, $DockerClient->getDockerImages());
 		foreach ($images as $img) {
-			$localVersion = null;
-			if (!empty($updateStatus[$img]) && array_key_exists('local', $updateStatus[$img])) {
-				$localVersion = $updateStatus[$img]['local'];
-			}
-			if ($localVersion === null) {
-				$localVersion = $this->inspectLocalVersion($img);
-			}
+			// Always re-inspect the local image on reload. Reusing the cached local
+			// value produced permanent false positives after any change to what the
+			// remote-version lookup returns (e.g. the switch from index digest to
+			// image config digest): the cached local would stay in the old format
+			// while the fresh remote would be in the new format, so local != remote
+			// forever until the entry was manually deleted. Local inspect is a
+			// docker daemon call on an already-pulled image, so the cost is
+			// negligible compared to the network round-trip for the remote lookup.
+			$localVersion  = $this->inspectLocalVersion($img);
 			$remoteVersion = $this->getRemoteVersionV2($img);
 			$status = ($localVersion && $remoteVersion) ? (($remoteVersion == $localVersion) ? 'true' : 'false') : 'undef';
 			$updateStatus[$img] = ['local' => $localVersion, 'remote' => $remoteVersion, 'status' => $status];
@@ -633,12 +740,18 @@ class DockerUpdate{
 	public function inspectLocalVersion($image) {
 		$DockerClient = new DockerClient();
 		$inspect      = $DockerClient->getDockerJSON('/images/'.$image.'/json');
+		// Prefer the image config digest (Id) over RepoDigests. RepoDigests stores the
+		// index/manifest-list digest that Docker pulled from the registry, which changes
+		// whenever the registry republishes the index even if the underlying layers are
+		// identical (e.g. Docker Hub re-tagging redis:8, postgres:17, etc.). The Id is
+		// sha256(image config JSON) and is content-addressed on the actual layer set, so
+		// it only changes when there is real new content.
+		if (!empty($inspect['Id'])) return $inspect['Id'];
+		// Fallback for pathological inspect responses missing Id.
 		if (empty($inspect['RepoDigests'])) return null;
-
 		$repoDigest = $inspect['RepoDigests'][array_key_last($inspect['RepoDigests'])];
 		$shaPos = strpos($repoDigest, '@sha256:');
 		if ($shaPos === false) return null;
-
 		return substr($repoDigest, $shaPos + 1);
 	}
 
